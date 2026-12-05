@@ -40,6 +40,7 @@ type KcpClient struct {
 	queueSize int
 	closeOnce sync.Once
 	closeChan chan struct{}
+	started   atomic.Bool
 	m         stream.Metrics
 }
 
@@ -111,6 +112,9 @@ func (c *KcpClient) registerMetrics() {
 // （500ms → 30s 指数退避）。UDP 下这点更重要：对端重启不会给本端任何通知，
 // 只能靠重连把连接重新拉起来。
 func (c *KcpClient) ListenAndServe(ctx context.Context) error {
+	if !c.started.CompareAndSwap(false, true) {
+		return errors.New("kcp client already serving")
+	}
 	select {
 	case <-c.closeChan:
 		return errors.New("kcp client closed")
@@ -118,6 +122,9 @@ func (c *KcpClient) ListenAndServe(ctx context.Context) error {
 	}
 
 	done, err := c.serveOnce(ctx)
+	if !c.Connect.Options().KeepAlive {
+		return err
+	}
 	go nrpc.ServeReconnect(ctx, nrpc.ReconnectConfig{
 		Name:       "kcp",
 		Addr:       c.address,
@@ -132,7 +139,7 @@ func (c *KcpClient) ListenAndServe(ctx context.Context) error {
 
 // serveOnce 拨一条连接并起它的读写循环，返回该连接结束时会关闭的信号。
 func (c *KcpClient) serveOnce(ctx context.Context) (<-chan struct{}, error) {
-	conn, err := Dial(c.address, c.cfg)
+	conn, err := dialContext(ctx, c.address, c.cfg)
 	if err != nil {
 		return nil, err
 	}
@@ -153,23 +160,31 @@ func (c *KcpClient) serveOnce(ctx context.Context) (<-chan struct{}, error) {
 	if a := c.authSnapshot(); a != nil {
 		_ = ch.SetLocalAuth(a)
 	}
-	c.ch.Store(ch)
-
 	if c.handler != nil {
 		if err := c.handler.OnConnect(ctx, c.address); err != nil {
-			_ = conn.Close()
-			c.ch.Store(nil)
+			_ = ch.Close()
 			return nil, err
 		}
 	}
+	c.ch.Store(ch)
+	if !nrpc.SleepCtx(ctx, c.closeChan, 0) {
+		c.ch.CompareAndSwap(ch, nil)
+		_ = ch.Close()
+		return nil, errors.New("kcp client closed")
+	}
+	stop := context.AfterFunc(ctx, func() {
+		c.ch.CompareAndSwap(ch, nil)
+		_ = ch.Close()
+	})
 	done := make(chan struct{})
 	go func() {
 		defer func() {
-			c.ch.Store(nil)
+			stop()
+			c.ch.CompareAndSwap(ch, nil)
+			_ = ch.Close()
 			if c.handler != nil {
 				_ = c.handler.OnClose(ctx, ch)
 			}
-			_ = ch.Close()
 			close(done)
 		}()
 		if c.handler != nil {
@@ -273,7 +288,7 @@ func (c *KcpClient) Ready() bool { return c.ch.Load() != nil }
 
 func (c *KcpClient) Close() error {
 	c.closeOnce.Do(func() { close(c.closeChan) })
-	if ch := c.ch.Load(); ch != nil {
+	if ch := c.ch.Swap(nil); ch != nil {
 		return ch.Close()
 	}
 	return nil

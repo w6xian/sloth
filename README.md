@@ -181,7 +181,7 @@ AI 对话这类"问一次、持续吐增量、前端往气泡里追加"的场景
 **ws / wss —— 默认选择**
 
 - 适合：浏览器直连（[examples/ws/web](examples/ws/web) 下有配套的 JS 客户端）、走 Nginx 反代与 80/443、需要 HTTP 概念（mux router / origin 校验 / uri path）、需要"重连即恢复会话"。
-- `ws` 是五个里**唯一**带 `KeepAlive` + `runRelogin`（重连后自动重新 Sign）的；`tcp / quic / kcp` 重连只恢复连接、不恢复会话，必须在客户端 `OnReady` 里自己重新 Sign。
+- 各传输都支持 `KeepAlive`。WS/WSS 还支持重登录钩子；TCP/QUIC/KCP 重连只恢复连接，需要会话时应在客户端 `OnReady` 里重新 Sign。
 - 单 IP 连接限额目前**仅 ws 生效**（它靠 HTTP 请求头取 IP）。挂在反代后面要开 `sloth.WithTrustProxyHeaders(true)` 才认 `X-Forwarded-For`，且只在可信代理之后开——否则这个头可以伪造，限额形同虚设。
 - `wss` = `ws` + TLS，配置是 Connect 级的：`sloth.WithTLSConfig(...)` 或 `sloth.WithTLSCertKey(certFile, keyFile)`。这一份配置同时供 QUIC 使用，但**不会**把 ws / tcp 端口也变成 TLS。
 
@@ -199,7 +199,7 @@ AI 对话这类"问一次、持续吐增量、前端往气泡里追加"的场景
 **kcp —— 高丢包 + 延迟敏感**
 
 - 适合：丢包率高且延迟敏感的实时链路；自带 BlockCrypt 做载荷加密，**不需要证书**。
-- 代价：FEC 是用带宽换延迟（默认未开）、UDP 没有连接状态（对端掉电只能等 `ReadWait` 超时才发现）、两端配置必须逐项一致否则表现为"连得上、一直没响应"。
+- 代价：FEC 是用带宽换延迟（默认未开）；UDP 没有连接状态，静默丢包时 RPC 可能超时但不一定立即触发重连。两端配置必须逐项一致，否则可能连得上却没有响应。
 - 要保密就别用默认的 `none` 加密。
 
 ### 常见误选
@@ -243,7 +243,9 @@ go drpc.Serve()
 | 多路复用 | 一连接 = 一逻辑连接 | 一连接 = 一逻辑连接 | 一个 QUIC 连接可开多条流，每条流 = 一逻辑连接 | 一连接 = 一逻辑连接 |
 | 连接限额 | 全局 / `MaxConnsWS` / 单 IP | 全局 / `MaxConnsTCP` | 全局 / `MaxConnsQUIC` | 全局 / `MaxConnsKCP` |
 
-**TCP / QUIC / KCP 的断线重连只恢复"连接"，不恢复"会话"**：三者共用同一个循环（`nrpc.ServeReconnect`，首次拨号同步返回 error，之后后台按 500ms → 30s 退避重拨，连接被断掉则立刻重连），重连时会把已保存的身份补到新连接上，但**不会**自动重新 Sign，也不会重建服务端 bucket 里的 channel、不补发断连期间的房间广播 —— 这些语义仍未定，交回业务决定。
+**重连和关闭**：首次拨号不等待；之后各传输按 500ms、1s、2s 等指数窗口退避，实际等待为窗口的 75% 至 100%，硬上限 30s。短连接反复断开不会重置退避，连接连续存活至少 30s 后才重置。默认开启 `KeepAlive`，设 `Connect.Option.KeepAlive = false`（拨号前）可禁用重拨。`Connect.Close()` 或取消 `Dial` 的上下文会停止客户端重连；关闭会结束当前连接上等待回包的调用。
+
+**TCP / QUIC / KCP 的重连只恢复连接，不恢复服务端会话**：首次拨号仍同步返回错误，启用 `KeepAlive` 时后续由后台恢复。重连只回填本地身份，不自动重新 Sign，不重建房间成员。已发出的 RPC 可能已在对端执行，框架不会重放请求、推送或广播；非幂等操作不要盲重试。`sloth_rpc_reconnect_attempts_total` 只统计实际发起的重拨，不计首次拨号。
 
 因此使用 TCP / QUIC / KCP 客户端时，**必须在客户端钩子的 `OnReady` 里重新 Sign/Reg**（不能在 `OnReady` 里同步发 RPC：读写泵还没跑起来会等不到回包，应另起 goroutine）。需要"重连即自动恢复会话"的场景请先用 `ws`（`KeepAlive` + `runRelogin`）。
 
@@ -277,8 +279,20 @@ ch.OnError(func(err error) { /* 连接级处理 */ })   // 传 nil 复位为默�
 - **不需要证书**：与 QUIC 相反，KCP 自带 BlockCrypt 做载荷加密（`none` / `aes` / `salsa20` / `tea` / `xor` / `blowfish` / `sm4`），没有证书也能跑。要保密就别用默认的 `none`。
 - **FEC 是用带宽换延迟**：`DataShards=10, ParityShards=3` 表示每 10 个包带 3 个冗余包，丢包时可直接恢复而不必等重传；丢包率高的链路值得开，带宽紧张则不要。
 - **默认不做低延迟调优**：零值 `KCPConfig{}` 就是 kcp-go 的原生行为，不会悄悄改默认参数。要低延迟用 `option.FastKCPConfig()`（nodelay + 128 窗口 + 流模式 + 立即 ACK），代价是关闭拥塞控制、ACK 流量翻倍——共享带宽环境慎用 `NC=1`。
-- **UDP 没有连接状态**：对端掉电时本端收不到任何通知，只能等读超时（`ReadWait`）才发现连接已死，"半开连接"的检出比 TCP 慢。
+- **UDP 没有连接状态**：对端掉电时本端收不到关闭通知。`ReadWait` 约束等待 RPC 回包的时间，不是 KCP 心跳；需要有界检测时，应在业务侧主动探活并决定何时关闭失效链路。
 - **端口要放 UDP**：与 QUIC 一样，安全组 / 防火墙别只放 TCP。
+
+### 测试与基准
+
+```powershell
+go test -count=1 ./...
+go test -race -count=1 ./...
+go vet ./...
+go test -run '^$' -bench '^BenchmarkRPCRoundTrip$' -benchmem -benchtime=1s -count=5 .
+go test -run '^$' -bench '^BenchmarkRPCReconnect$' -benchmem -count=3 .
+```
+
+稳态基准比较 WS、TCP、QUIC、KCP 的同一组回显负载（32 B、1 KiB、32 KiB；串行及单连接并行），不重试，也不把握手和预热计入耗时。吞吐分子仅计请求业务载荷，不计回包、编码或协议开销。重连基准从本地关闭通道开始，单独报告到新连接就绪及首个业务回包的时间，均包含退避等待；它不是掉线探测或公网弱网基准。
 
 ## 可复用的子包（不起连接也能用）
 

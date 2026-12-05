@@ -13,8 +13,8 @@ import (
 
 	"github.com/w6xian/sloth/v4/bucket"
 	"github.com/w6xian/sloth/v4/logger"
-	"github.com/w6xian/sloth/v4/metrics"
 	"github.com/w6xian/sloth/v4/message"
+	"github.com/w6xian/sloth/v4/metrics"
 	"github.com/w6xian/sloth/v4/nrpc"
 	"github.com/w6xian/sloth/v4/types/auth"
 	"github.com/w6xian/sloth/v4/types/trpc"
@@ -209,16 +209,14 @@ func (ch *Channel) Push(ctx context.Context, msg *message.Msg) error {
 }
 
 func (ch *Channel) Close() error {
-	ch.Lock.Lock()
-	defer ch.Lock.Unlock()
-
-	ch.doneOnce.Do(func() { close(ch.done) })
-	// 唤醒所有等回包的调用：否则它们要干等到超时才返回
-	ch.CloseCalls()
-	ch.closed.Store(true)
-	if ch.conn != nil {
-		_ = ch.conn.Close()
-	}
+	ch.doneOnce.Do(func() {
+		ch.closed.Store(true)
+		close(ch.done)
+		ch.CloseCalls()
+		if ch.conn != nil {
+			_ = ch.conn.Close()
+		}
+	})
 	return nil
 }
 
@@ -227,26 +225,28 @@ func (ch *Channel) Close() error {
 // 读：按 FN 帧分帧 → 交给 dispatch（服务端是 HandleFn/业务钩子，客户端是回包分发）。
 // 写：串行消费 bcast / PRpcCaller / PRpcBacker —— 单一写者，无需加锁。
 func RunPump(ctx context.Context, ch *Channel, dispatch func(context.Context, []byte) error, m Metrics) {
-	defer func() {
+	recoverPump := func() {
 		if err := recover(); err != nil {
 			if m.PumpRecovers != nil {
 				m.PumpRecovers.Inc()
 			}
 			logger.Errorw(ctx, "stream pump recover", "err", err, "remote", ch.PAddr)
 		}
-	}()
-
+	}
 	done := make(chan struct{})
 	go func() {
 		defer close(done)
+		defer ch.Close()
+		defer recoverPump()
 		writePump(ctx, ch)
 	}()
-
+	defer func() {
+		// 读写任一侧停止都要关底层连接，让另一侧的阻塞 I/O 退出。
+		_ = ch.Close()
+		<-done
+	}()
+	defer recoverPump()
 	readPump(ctx, ch, dispatch, m)
-
-	// 读循环结束即连接结束：通知写循环退出并等它收尾
-	_ = ch.Close()
-	<-done
 }
 
 // readPump 读循环：分帧 + 分发。
@@ -267,6 +267,7 @@ func readPump(ctx context.Context, ch *Channel, dispatch func(context.Context, [
 				logger.Errorw(ctx, "stream readPump failed", "err", err, "remote", ch.PAddr)
 			}
 			// 钩子对所有"非本端主动关闭"的错误保持生效：业务可能靠它触发重连或清理
+			_ = ch.Close()
 			if ch.errHandler != nil {
 				ch.errHandler(err)
 			}

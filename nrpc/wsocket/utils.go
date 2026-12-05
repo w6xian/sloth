@@ -2,6 +2,7 @@ package wsocket
 
 import (
 	"context"
+	"encoding/base64"
 	"errors"
 	"fmt"
 	"strconv"
@@ -106,39 +107,25 @@ func getSliceName() string {
 
 // 分块发送数据
 func slicesTextSend(n string, conn *websocket.Conn, data []byte, sliceSize int) error {
-	// 单分片快路径：绝大多数消息远小于分片上限，
-	// 走 frame.Split 会额外分配 []*DataSlice 与 DataSlice 对象（每个分片一次堆分配），
-	// 这里直接在栈上构造分片并编码，省掉这两处分配。
-	if size := clampSliceSize(sliceSize); len(data) <= size {
-		buf := frame.AppendSliceJSON(make([]byte, 0, 80+len(data)*4/3+8), frame.DataSlice{
+	const maxFragments, maxFragmentSize = 255, 0xFFFF
+	if len(data) > maxFragments*maxFragmentSize {
+		return fmt.Errorf("message requires more than %d websocket fragments", maxFragments)
+	}
+	// 分片计数在线上只有一个字节。必要时增大片长，避免静默回绕。
+	size := max(clampSliceSize(sliceSize), (len(data)+maxFragments-1)/maxFragments)
+	total := max(1, (len(data)+size-1)/size)
+	buf := make([]byte, 0, 64+base64.StdEncoding.EncodedLen(min(size, len(data))))
+	for i := 0; i < total; i++ {
+		start, end := i*size, min((i+1)*size, len(data))
+		buf = frame.AppendSliceJSON(buf[:0], frame.DataSlice{
 			P: frame.TextMessage,
 			N: n,
-			T: 1,
-			I: 0,
+			T: byte(total),
+			I: byte(i),
 			S: uint32(len(data)),
-			D: data,
+			D: data[start:end],
 		})
-		w, err := conn.NextWriter(websocket.TextMessage)
-		if err != nil {
-			return err
-		}
-		if _, err := w.Write(buf); err != nil {
-			return err
-		}
-		return w.Close()
-	}
-	// data 按大小分成多个块发送
-	slices, err := frame.Split(n, data, sliceSize, frame.TextMessage)
-	if err != nil {
-		return err
-	}
-	for _, slice := range slices {
-		w, err := conn.NextWriter(websocket.TextMessage)
-		if err != nil {
-			return err
-		}
-		w.Write(slice.Bytes())
-		if err := w.Close(); err != nil {
+		if err := conn.WriteMessage(websocket.TextMessage, buf); err != nil {
 			return err
 		}
 	}
@@ -171,33 +158,37 @@ func clampSliceSize(sliceSize int) int {
 //     不再退回透传——否则半个分片会被当成完整业务数据交给 OnData。
 func receiveMessage(conn nrpc.IReadConn, messageType byte, message []byte) ([]byte, error) {
 	sc, err := frame.FromType(message, messageType)
-	if err != nil {
+	if err != nil || sc.P&0x3F != messageType {
 		// 不是分片帧：不做任何改写，交给下游按协议判定
 		return message, nil
 	}
-	id := sc.N
-	dataSize := sc.S
-	// 长度声明来自报文：超限直接拒绝，避免按恶意 length 一次性申请巨额内存
-	if dataSize > maxReassembleSize {
-		return nil, fmt.Errorf("message size %d exceeds limit %d", dataSize, maxReassembleSize)
+	if sc.T == 0 || sc.I != 0 {
+		return nil, errors.New("invalid first websocket fragment")
 	}
-	// 接收完整数据
-	data := make([]byte, 0, dataSize)
-	data = append(data, sc.D...)
-	if int(dataSize) <= len(data) && sc.I == sc.T-1 {
-		return data, nil
+	limit := maxReassembleSize
+	if messageType == TextMessage {
+		if sc.S > maxReassembleSize {
+			return nil, fmt.Errorf("message size %d exceeds limit %d", sc.S, maxReassembleSize)
+		}
+		limit = int(sc.S)
+	}
+	if len(sc.D) > limit || (sc.T == 1 && messageType == TextMessage && len(sc.D) != limit) {
+		return nil, errors.New("websocket fragment length mismatch")
+	}
+	if sc.T == 1 {
+		return sc.D, nil
 	}
 
-	for {
+	// 文本分片声明总长度，二进制分片只声明本片长度；两者都限制实际累计字节。
+	initialCap := min(limit, max(len(sc.D), min(int(sc.S), 64<<10)))
+	data := append(make([]byte, 0, initialCap), sc.D...)
+	for next := 1; next < int(sc.T); next++ {
 		msgType, message, err := conn.ReadMessage()
 		if err != nil {
-			// 任何读错误（对端关闭、EOF、读超时、协议错误）都必须终止本次接收。
-			// 原实现只对"非预期关闭"返回错误，其余错误会带着可能为 nil 的 message
-			// 继续往下解析，既掩盖了真实的断连原因，也浪费一轮无效解析。
 			return nil, err
 		}
-		if message == nil || msgType == CloseMessage || msgType == PingMessage || msgType == PongMessage {
-			return nil, fmt.Errorf("message is nil or msgType is close or ping or pong message")
+		if msgType != int(messageType) {
+			return nil, errors.New("websocket fragment type changed")
 		}
 
 		slices, err := frame.FromType(message, byte(msgType))
@@ -205,13 +196,16 @@ func receiveMessage(conn nrpc.IReadConn, messageType byte, message []byte) ([]by
 			return nil, err
 		}
 
-		if id != slices.N {
-			return nil, fmt.Errorf("id not match")
+		if slices.P&0x3F != messageType || slices.N != sc.N || slices.T != sc.T || int(slices.I) != next {
+			return nil, errors.New("websocket fragment sequence mismatch")
+		}
+		if len(slices.D) > limit-len(data) || (messageType == TextMessage && slices.S != sc.S) {
+			return nil, errors.New("websocket fragment length mismatch")
 		}
 		data = append(data, slices.D...)
-		// realSize := utf8.RuneCountInString(string(data))
-		if int(dataSize) <= len(data) && slices.I == slices.T-1 {
-			return data, nil
-		}
 	}
+	if messageType == TextMessage && len(data) != limit {
+		return nil, errors.New("websocket message length mismatch")
+	}
+	return data, nil
 }

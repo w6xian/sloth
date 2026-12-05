@@ -54,10 +54,27 @@ func ReadFrame(r *bufio.Reader, head []byte) ([]byte, error) {
 	if uint64(length) > uint64(fn.FnMaxDataSize) {
 		return nil, fmt.Errorf("%w: length=%d, limit=%d", errFrameTooLarge, length, fn.FnMaxDataSize)
 	}
-	frame := make([]byte, fn.FnHeaderSize+int(length))
+	const readChunk = 64 << 10
+	total := fn.FnHeaderSize + int(length)
+	step := min(int(length), readChunk)
+	frame := make([]byte, fn.FnHeaderSize+step)
 	copy(frame, head[:fn.FnHeaderSize])
-	if length > 0 {
+	if step > 0 {
 		if _, err := io.ReadFull(r, frame[fn.FnHeaderSize:]); err != nil {
+			return nil, err
+		}
+	}
+	// 大帧必须实际到达才逐步分配，避免仅凭帧头就占满内存。
+	for len(frame) < total {
+		end := min(total, len(frame)+readChunk)
+		if end > cap(frame) {
+			grown := make([]byte, len(frame), min(total, 2*cap(frame)))
+			copy(grown, frame)
+			frame = grown
+		}
+		start := len(frame)
+		frame = frame[:end]
+		if _, err := io.ReadFull(r, frame[start:]); err != nil {
 			return nil, err
 		}
 	}

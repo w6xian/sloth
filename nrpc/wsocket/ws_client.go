@@ -2,8 +2,10 @@ package wsocket
 
 import (
 	"context"
+	"crypto/tls"
 	"errors"
 	"fmt"
+	"net"
 	"net/http"
 	"net/url"
 	"runtime/debug"
@@ -14,15 +16,15 @@ import (
 
 	"github.com/w6xian/sloth/v4/bucket"
 	"github.com/w6xian/sloth/v4/logger"
-	"github.com/w6xian/sloth/v4/metrics"
-	"github.com/w6xian/sloth/v4/utils"
-	"github.com/w6xian/sloth/v4/utils/id"
 	"github.com/w6xian/sloth/v4/message"
+	"github.com/w6xian/sloth/v4/metrics"
 	"github.com/w6xian/sloth/v4/nrpc"
 	"github.com/w6xian/sloth/v4/option"
 	"github.com/w6xian/sloth/v4/types/auth"
 	"github.com/w6xian/sloth/v4/types/handler"
 	"github.com/w6xian/sloth/v4/types/trpc"
+	"github.com/w6xian/sloth/v4/utils"
+	"github.com/w6xian/sloth/v4/utils/id"
 
 	"github.com/gorilla/mux"
 	"github.com/gorilla/websocket"
@@ -38,6 +40,8 @@ type LocalClient struct {
 	address  string
 	handler  handler.IClientHandleMessage
 	client   trpc.ICall
+	closed   bool
+	cancel   context.CancelFunc
 
 	defaultHeader message.Header
 
@@ -82,6 +86,7 @@ func (c *LocalClient) SetHeader(key string, value string) error {
 func (c *LocalClient) SetOrigin(origins ...string) error {
 	return nil
 }
+
 // SetChannelQueueSize 设置客户端连接的队列容量（见 option.WithChannelQueueSize）。
 func (c *LocalClient) SetChannelQueueSize(n int) {
 	if n > 0 {
@@ -133,6 +138,11 @@ func NewLocalClient(connect trpc.ICallRpc, options ...option.ConnectOption) *Loc
 		ReadBufferSize:    c.ReadBufferSize,
 		WriteBufferSize:   c.WriteBufferSize,
 		EnableCompression: false,
+	}
+	if provider, ok := connect.(interface{ TLSConfig() *tls.Config }); ok {
+		if cfg := provider.TLSConfig(); cfg != nil {
+			c.dialer.TLSClientConfig = cfg.Clone()
+		}
 	}
 	return s
 }
@@ -188,39 +198,16 @@ func signalClose(closeChan chan struct{}) {
 	}
 }
 
-// 重连退避区间：断线后按 500ms → 30s 指数退避（带抖动），
-// 既能在网络恢复后快速重连，又能避免服务端重启时所有客户端同一时刻集体冲击（惊群）。
-const (
-	reconnectMinWait = 500 * time.Millisecond
-	reconnectMaxWait = 30 * time.Second
-)
-
 // dialErrLog 拨号失败日志采样计数：弱网期间失败会连续发生，
 // 全量打印会形成日志风暴，故仅首次与每满 20 次记录一条。
 // 精确累计值见指标 sloth_client_dial_errors_total。
 var (
 	dialErrLog atomic.Uint64
 
-	clientDialErrors = metrics.NewCounter("sloth_client_dial_errors_total", "客户端拨号失败次数")
-	clientReconnects = metrics.NewCounter("sloth_client_reconnects_total", "客户端重连尝试次数")
+	clientDialErrors  = metrics.NewCounter("sloth_client_dial_errors_total", "客户端拨号失败次数")
+	clientReconnects  = metrics.NewCounter("sloth_client_reconnects_total", "客户端重连尝试次数")
+	reconnectAttempts = metrics.NewCounter("sloth_rpc_reconnect_attempts_total", "客户端实际发起的重连拨号次数")
 )
-
-// backoff 计算第 attempt 次（从 0 开始）失败后的等待时长，带 ±25% 抖动。
-func backoff(attempt int) time.Duration {
-	if attempt < 0 {
-		attempt = 0
-	}
-	if attempt > 32 {
-		attempt = 32
-	}
-	d := reconnectMinWait << uint(attempt)
-	if d <= 0 || d > reconnectMaxWait {
-		d = reconnectMaxWait
-	}
-	// 抖动：d/4 范围内随机，避免多客户端同步重连
-	jitter := time.Duration(utils.RandInt64(0, int64(d/4)))
-	return d - d/8 + jitter
-}
 
 // ListenAndServe 建立并维持到服务端的连接，直到 ctx 结束或 KeepAlive 关闭。
 //
@@ -228,6 +215,20 @@ func backoff(attempt int) time.Duration {
 // 每次断线都多保留一层栈帧（持有 ctx/resp 等引用且永不释放），
 // 长时间运行的客户端栈会单调增长。
 func (c *LocalClient) ListenAndServe(ctx context.Context) error {
+	c.clientMu.Lock()
+	if c.closed || c.cancel != nil {
+		c.clientMu.Unlock()
+		return errors.New("websocket client closed or already serving")
+	}
+	ctx, cancel := context.WithCancel(ctx)
+	c.cancel = cancel
+	c.clientMu.Unlock()
+	defer func() {
+		cancel()
+		c.clientMu.Lock()
+		c.cancel = nil
+		c.clientMu.Unlock()
+	}()
 	defer func() {
 		if err := recover(); err != nil {
 			c.log(logger.Error, "ListenAndServe recover err : %v", err)
@@ -241,11 +242,20 @@ func (c *LocalClient) ListenAndServe(ctx context.Context) error {
 	c.log(logger.Info, "new client connect %s", addr)
 
 	for attempt := 0; ; attempt++ {
+		if attempt > 0 && !nrpc.SleepCtx(ctx, nil, nrpc.Backoff(attempt)) {
+			return ctx.Err()
+		}
 		if err := ctx.Err(); err != nil {
 			return err
 		}
-		conn, resp, err := c.dialOnce(addr)
+		if attempt > 0 {
+			reconnectAttempts.Inc()
+		}
+		conn, resp, err := c.dialOnce(ctx, addr)
 		if err != nil {
+			if ctx.Err() != nil {
+				return ctx.Err()
+			}
 			if !c.KeepAlive {
 				return err
 			}
@@ -254,13 +264,8 @@ func (c *LocalClient) ListenAndServe(ctx context.Context) error {
 			if n := dialErrLog.Add(1); n == 1 || n%20 == 0 {
 				c.log(logger.Error, "connect server %s err: %v (failures:%d)", addr, err, n)
 			}
-			if !c.sleep(ctx, backoff(attempt)) {
-				return ctx.Err()
-			}
 			continue
 		}
-		// 连接成功：重置退避计数
-		attempt = -1
 		// 调用OnConnect
 		if c.handler != nil {
 			if err := c.handler.OnConnect(ctx, resp); err != nil {
@@ -270,6 +275,7 @@ func (c *LocalClient) ListenAndServe(ctx context.Context) error {
 			}
 		}
 		// 阻塞服务这条连接，直到它结束（断开/关闭）
+		connectedAt := time.Now()
 		c.ClientWs(ctx, conn, resp)
 		if !c.KeepAlive {
 			return nil
@@ -277,12 +283,14 @@ func (c *LocalClient) ListenAndServe(ctx context.Context) error {
 		if err := ctx.Err(); err != nil {
 			return err
 		}
-		// 连接是被对端/网络断掉的，立刻重连，不再退避等待
+		if time.Since(connectedAt) >= nrpc.ReconnectMaxWait {
+			attempt = 0
+		}
 	}
 }
 
 // dialOnce 发起一次拨号。
-func (c *LocalClient) dialOnce(addr string) (*websocket.Conn, *http.Response, error) {
+func (c *LocalClient) dialOnce(ctx context.Context, addr string) (*websocket.Conn, *http.Response, error) {
 	header := make(http.Header)
 	header["app_id"] = []string{c.appID}
 	for k, v := range c.Header {
@@ -292,22 +300,45 @@ func (c *LocalClient) dialOnce(addr string) (*websocket.Conn, *http.Response, er
 	if dialer == nil {
 		dialer = websocket.DefaultDialer
 	}
-	return dialer.Dial(addr, header)
+	// Gorilla bounds the upgrade by deadline but does not interrupt a blocked
+	// HTTP response read when only the caller's context is canceled.
+	d := *dialer
+	dial := d.NetDialContext
+	if dial == nil {
+		dial = (&net.Dialer{}).DialContext
+	}
+	var stop func() bool
+	d.NetDialContext = func(dialCtx context.Context, network, addr string) (net.Conn, error) {
+		conn, err := dial(dialCtx, network, addr)
+		if err == nil {
+			stop = context.AfterFunc(ctx, func() { _ = conn.Close() })
+		}
+		return conn, err
+	}
+	conn, resp, err := d.DialContext(ctx, addr, header)
+	if stop != nil {
+		stop()
+	}
+	if err != nil && resp != nil && resp.Body != nil {
+		_ = resp.Body.Close()
+	}
+	return conn, resp, err
 }
 
-// sleep 等待 d；ctx 结束返回 false。
-func (c *LocalClient) sleep(ctx context.Context, d time.Duration) bool {
-	if d <= 0 {
-		return ctx.Err() == nil
+func (c *LocalClient) Close() error {
+	c.clientMu.Lock()
+	c.closed = true
+	cancel, client := c.cancel, c.client
+	c.client = nil
+	c.clientMu.Unlock()
+	if cancel != nil {
+		cancel()
 	}
-	timer := time.NewTimer(d)
-	defer timer.Stop()
-	select {
-	case <-ctx.Done():
-		return false
-	case <-timer.C:
-		return true
+	if ch, ok := client.(*WsChannelClient); ok {
+		ch.CloseCalls()
+		ch.closeConn()
 	}
+	return nil
 }
 
 // Client 返回底层客户端通道（连接建立后非 nil，用于调用方轮询连接就绪状态）
@@ -363,25 +394,53 @@ func (c *LocalClient) ClientWs(ctx context.Context, conn *websocket.Conn, resp *
 	//default broadcast size eq 512
 	wsConn.Conn = conn
 	wsConn.RoomId = 0
-	c.clientMu.Lock()
-	c.client = wsConn
-	c.clientMu.Unlock()
 	// 会话恢复：新连接默认没有任何身份信息，把上次成功设置的认证信息回填，
 	// 保证 GetAuthInfo/本地状态在重连后依旧可用（服务端 bucket 的重新注册由
 	// relogin 钩子或业务 OnReady 里的登录 RPC 完成）。
 	if saved := c.savedAuth(); saved != nil {
 		_ = wsConn.SetAuthInfo(saved)
 	}
+	c.clientMu.Lock()
+	if c.closed || ctx.Err() != nil || c.client != nil {
+		c.clientMu.Unlock()
+		wsConn.closeConn()
+		return
+	}
+	c.client = wsConn
+	c.clientMu.Unlock()
 	ctx, cancel := context.WithCancel(ctx)
+	defer func() {
+		cancel()
+		wsConn.CloseCalls()
+		wsConn.closeConn()
+		c.clientMu.Lock()
+		if c.client == wsConn {
+			c.client = nil
+		}
+		c.clientMu.Unlock()
+	}()
+	stop := context.AfterFunc(ctx, func() {
+		wsConn.CloseCalls()
+		wsConn.closeConn()
+	})
+	defer stop()
 	//get data from websocket conn
-	go c.readPump(ctx, wsConn, closeChan, resp)
+	go func() {
+		defer cancel()
+		c.readPump(ctx, wsConn, closeChan, resp)
+	}()
 	//send data to websocket conn
-	go c.writePump(ctx, wsConn, closeChan)
+	go func() {
+		defer cancel()
+		c.writePump(ctx, wsConn, closeChan)
+	}()
 	// 自动重新登录/注册：必须在读写协程启动之后执行（登录本身要发包）。
 	c.runRelogin(ctx)
 	// 等待关闭信号
-	<-closeChan
-	cancel()
+	select {
+	case <-closeChan:
+	case <-ctx.Done():
+	}
 }
 
 // runRelogin 执行自动重新登录钩子。
@@ -585,6 +644,7 @@ func (c *LocalClient) readPump(ctx context.Context, ch *WsChannelClient, closeCh
 		// 来自服务器的消息
 		messageType, msg, err := conn.ReadMessage()
 		if err != nil {
+			ch.CloseCalls()
 			// 与服务端同一个坑：IsUnexpectedCloseError 对 EOF/读超时返回 false，
 			// 也就是"最常见的断开"走的是 else 分支，不该按 ERROR 刷。
 			// 旧实现先无差别 Errorw 一条，再补一条无上下文的 c.log(Error,"…")（nil ctx → 无 trace）。

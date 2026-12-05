@@ -14,8 +14,8 @@ import (
 	"github.com/w6xian/sloth/v4/bucket"
 	"github.com/w6xian/sloth/v4/codec"
 	"github.com/w6xian/sloth/v4/logger"
-	"github.com/w6xian/sloth/v4/metrics"
 	"github.com/w6xian/sloth/v4/message"
+	"github.com/w6xian/sloth/v4/metrics"
 	"github.com/w6xian/sloth/v4/nrpc"
 	"github.com/w6xian/sloth/v4/nrpc/stream"
 	"github.com/w6xian/sloth/v4/option"
@@ -50,6 +50,7 @@ type QuicClient struct {
 	queueSize int
 	closeOnce sync.Once
 	closeChan chan struct{}
+	started   atomic.Bool
 	m         stream.Metrics
 
 	// p2p 打洞产物（可选）：非 nil 时握手直接跑在这条已打洞的 socket 上，
@@ -137,8 +138,7 @@ func (c *QuicClient) registerMetrics() {
 // 与 TCP 客户端一致（见 nrpc.ServeReconnect）：
 //
 //   - 首次拨号**同步**返回 error（保持原语义，调用方据此决定退出还是继续跑）；
-//   - 无论首次成功与否，后台都会起一个重连循环：连不上（服务器还没起来、正在
-//     维护）按 500ms → 30s 指数退避重试；连上之后又被断掉则立刻重连。
+//   - KeepAlive 开启时，无论首次成功与否，后续拨号都由后台带抖动退避。
 //
 // 注意 QUIC 每次重拨最多要等 handshakeTimeout（UDP 没有 RST，地址不可达不会
 // 立刻失败），所以"服务端还没起来"时两次尝试之间实际是 10s + 退避。
@@ -148,6 +148,9 @@ func (c *QuicClient) registerMetrics() {
 // 的 OnReady 里重新 Sign/Reg（不能在 OnReady 里同步发 RPC，pump 还没跑起来
 // 会等不到回包，应另起 goroutine）。
 func (c *QuicClient) ListenAndServe(ctx context.Context) error {
+	if !c.started.CompareAndSwap(false, true) {
+		return errors.New("quic client already serving")
+	}
 	select {
 	case <-c.closeChan:
 		return errors.New("quic client closed")
@@ -162,6 +165,9 @@ func (c *QuicClient) ListenAndServe(ctx context.Context) error {
 
 	// 首次连接：失败同步返回，调用方能看到"现在连不上"。
 	done, err := c.serveOnce(ctx)
+	if !c.Connect.Options().KeepAlive {
+		return err
+	}
 	// 之后交给后台：服务器维护期间就在后台等着，起来后自动连上。
 	go nrpc.ServeReconnect(ctx, nrpc.ReconnectConfig{
 		Name:       "quic",
@@ -226,26 +232,32 @@ func (c *QuicClient) serveOnce(ctx context.Context) (<-chan struct{}, error) {
 	if a := c.authSnapshot(); a != nil {
 		_ = ch.SetLocalAuth(a)
 	}
-	c.ch.Store(ch)
-
 	if c.handler != nil {
 		if err := c.handler.OnConnect(ctx, c.address); err != nil {
 			_ = ch.Close()
 			_ = qconn.CloseWithError(quicgo.ApplicationErrorCode(0), "")
-			c.ch.Store(nil)
 			return nil, err
 		}
 	}
+	c.ch.Store(ch)
+	closeConn := sync.OnceFunc(func() {
+		c.ch.CompareAndSwap(ch, nil)
+		_ = ch.Close()
+		_ = qconn.CloseWithError(quicgo.ApplicationErrorCode(0), "")
+	})
+	if !nrpc.SleepCtx(ctx, c.closeChan, 0) {
+		closeConn()
+		return nil, errors.New("quic client closed")
+	}
+	stop := context.AfterFunc(ctx, closeConn)
 	done := make(chan struct{})
 	go func() {
 		defer func() {
-			c.ch.Store(nil)
+			stop()
+			closeConn()
 			if c.handler != nil {
 				_ = c.handler.OnClose(ctx, ch)
 			}
-			_ = ch.Close()
-			// 流关闭后 QUIC 连接本身也要关，否则 idle timeout 之前一直占着
-			_ = qconn.CloseWithError(quicgo.ApplicationErrorCode(0), "")
 			close(done)
 		}()
 		if c.handler != nil {
@@ -305,7 +317,7 @@ func (c *QuicClient) Push(ctx context.Context, msg *message.Msg) error {
 }
 
 func (c *QuicClient) DefaultHeader() message.Header {
-	if ch := c.ch.Load(); ch != nil {
+	if ch := c.ch.Swap(nil); ch != nil {
 		return ch.DefaultHeader()
 	}
 	return message.Header{}

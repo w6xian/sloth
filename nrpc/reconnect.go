@@ -16,17 +16,16 @@ const (
 	ReconnectMaxWait = 30 * time.Second
 )
 
-// Backoff 计算第 attempt 次（从 1 开始）失败后的等待时长，带 ±25% 抖动。
+var reconnectAttempts = metrics.NewCounter("sloth_rpc_reconnect_attempts_total", "客户端实际发起的重连拨号次数")
+
+// Backoff 计算第 attempt 次（从 1 开始）重连的等待时长，含抖动且不超过上限。
 func Backoff(attempt int) time.Duration {
-	if attempt < 1 {
-		attempt = 1
+	d := ReconnectMinWait
+	for attempt > 1 && d < ReconnectMaxWait {
+		d = min(2*d, ReconnectMaxWait)
+		attempt--
 	}
-	d := ReconnectMinWait << uint(attempt-1)
-	if d <= 0 || d > ReconnectMaxWait {
-		d = ReconnectMaxWait
-	}
-	jitter := time.Duration(utils.RandInt64(0, int64(d/4)))
-	return d - d/8 + jitter
+	return d - time.Duration(utils.RandInt64(0, int64(d/4)))
 }
 
 // SleepCtx 可被 ctx 取消 / closeCh 关闭打断的等待；返回 false 表示应当退出循环。
@@ -52,7 +51,7 @@ func SleepCtx(ctx context.Context, closeCh <-chan struct{}, d time.Duration) boo
 	case <-closeCh:
 		return false
 	case <-t.C:
-		return true
+		return SleepCtx(ctx, closeCh, 0)
 	}
 }
 
@@ -71,7 +70,7 @@ type ReconnectConfig struct {
 	Done <-chan struct{}
 	// CloseChan 客户端 Close() 时关闭的信号；可为 nil（只看 ctx）。
 	CloseChan <-chan struct{}
-	// Reconnects 重连尝试计数（失败一次记一次）；可为 nil。
+	// Reconnects 旧版分传输失败计数；可为 nil。
 	Reconnects *metrics.Counter
 	// Logf 日志输出；可为 nil（不打印）。签名与 logger.Logf 对齐。
 	Logf func(level logger.LogLevel, format string, args ...any)
@@ -88,6 +87,7 @@ func ServeReconnect(ctx context.Context, cfg ReconnectConfig) {
 		return
 	}
 	done := cfg.Done
+	connectedAt := time.Now()
 	attempt := 0
 	for {
 		if done == nil {
@@ -95,6 +95,7 @@ func ServeReconnect(ctx context.Context, cfg ReconnectConfig) {
 			if !SleepCtx(ctx, cfg.CloseChan, Backoff(attempt)) {
 				return
 			}
+			reconnectAttempts.Inc()
 			d, err := cfg.Dial(ctx)
 			if err != nil {
 				// 弱网/服务器未起来时失败会连续发生，采样打印避免刷屏
@@ -111,8 +112,8 @@ func ServeReconnect(ctx context.Context, cfg ReconnectConfig) {
 			if cfg.Logf != nil {
 				cfg.Logf(logger.Info, "%s reconnected to %s (attempts:%d)", cfg.Name, cfg.Addr, attempt)
 			}
-			attempt = 0
 			done = d
+			connectedAt = time.Now()
 			continue
 		}
 		select {
@@ -121,12 +122,14 @@ func ServeReconnect(ctx context.Context, cfg ReconnectConfig) {
 		case <-cfg.CloseChan:
 			return
 		case <-done:
-			// 连接是被对端/网络断掉的：立刻重连，不再退避等待
+			// 短连不清零，否则接受后立即关闭的服务端会被反复冲击。
+			if time.Since(connectedAt) >= ReconnectMaxWait {
+				attempt = 0
+			}
 			if cfg.Logf != nil {
 				cfg.Logf(logger.Info, "%s connection lost, reconnecting to %s", cfg.Name, cfg.Addr)
 			}
 			done = nil
-			attempt = 0
 		}
 	}
 }

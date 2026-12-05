@@ -84,6 +84,35 @@ func TestReadFrame_BadInput(t *testing.T) {
 	}
 }
 
+type headerThenEOF struct {
+	header       []byte
+	bodyReadSize int
+}
+
+func (r *headerThenEOF) Read(p []byte) (int, error) {
+	if len(r.header) != 0 {
+		n := copy(p, r.header)
+		r.header = r.header[n:]
+		return n, nil
+	}
+	r.bodyReadSize = len(p)
+	return 0, io.EOF
+}
+
+func TestReadFrameDoesNotPreallocateEntireUnreceivedBody(t *testing.T) {
+	header := make([]byte, fn.FnHeaderSize)
+	header[0], header[1] = fn.FnMagic1, fn.FnMagic2
+	binary.BigEndian.PutUint32(header[11:15], 8<<20)
+	raw := &headerThenEOF{header: header}
+	var head headBuf
+	if _, err := ReadFrame(bufio.NewReader(raw), head[:]); err == nil {
+		t.Fatal("accepted truncated frame")
+	}
+	if raw.bodyReadSize > 64<<10 {
+		t.Fatalf("reader received a %d-byte buffer before any body bytes arrived", raw.bodyReadSize)
+	}
+}
+
 func isErr(got, want error) bool {
 	for err := got; err != nil; err = unwrap(err) {
 		if err == want {

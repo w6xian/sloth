@@ -2,11 +2,13 @@ package nrpc
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"strings"
 	"sync"
 	"sync/atomic"
 	"testing"
+	"testing/synctest"
 	"time"
 
 	"github.com/w6xian/sloth/v4/actions"
@@ -88,6 +90,28 @@ func TestSendDataWriteTimeout(t *testing.T) {
 	if d := time.Since(start); d > time.Second {
 		t.Fatalf("write timeout took %v, want ~50ms", d)
 	}
+}
+
+func TestSendDataCanceledWhileQueueFull(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		cc := newCallChan(1, time.Minute, time.Minute)
+		cc.PRpcCaller <- []byte("already queued")
+		ctx, cancel := context.WithCancel(context.Background())
+		defer cancel()
+		result := make(chan error, 1)
+		go func() {
+			_, err := cc.SendData(ctx, 1, []byte("waiting"))
+			result <- err
+		}()
+		synctest.Wait()
+		cancel()
+		if err := <-result; !errors.Is(err, context.Canceled) {
+			t.Fatalf("blocked call returned %v", err)
+		}
+		if len(cc.pending) != 0 || len(cc.PRpcCaller) != 1 {
+			t.Fatal("canceled send leaked a waiter or changed the queue")
+		}
+	})
 }
 
 // 有读取但无响应 → 读阶段超时

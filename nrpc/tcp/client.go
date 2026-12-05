@@ -41,6 +41,7 @@ type TcpClient struct {
 	queueSize int
 	closeOnce sync.Once
 	closeChan chan struct{}
+	started   atomic.Bool
 	m         stream.Metrics
 }
 
@@ -109,8 +110,7 @@ func (c *TcpClient) registerMetrics() {
 // 与 ws 版的行为差异在这里收敛掉了：
 //
 //   - 首次拨号**同步**返回 error（保持原语义，调用方据此决定退出还是继续跑）；
-//   - 无论首次成功与否，后台都会起一个重连循环：连不上（服务器还没起来、正在
-//     维护）按 500ms → 30s 指数退避重试；连上之后又被断掉则立刻重连。
+//   - KeepAlive 开启时，无论首次成功与否，后续拨号都由后台带抖动退避。
 //     这样"服务端重启 / 网络抖动"对客户端是自动恢复的，不需要业务自己轮询。
 //
 // 重连后要做的事由业务决定：身份会自动补到新连接上（见 serveOnce 里的
@@ -118,6 +118,9 @@ func (c *TcpClient) registerMetrics() {
 // handler 的 OnReady 里重新 Sign/Reg（不能在 OnReady 里同步发 RPC，pump 还没
 // 跑起来会等不到回包，应另起 goroutine）。
 func (c *TcpClient) ListenAndServe(ctx context.Context) error {
+	if !c.started.CompareAndSwap(false, true) {
+		return errors.New("tcp client already serving")
+	}
 	select {
 	case <-c.closeChan:
 		return errors.New("tcp client closed")
@@ -126,6 +129,9 @@ func (c *TcpClient) ListenAndServe(ctx context.Context) error {
 
 	// 首次连接：失败同步返回，调用方能看到"现在连不上"。
 	done, err := c.serveOnce(ctx)
+	if !c.Connect.Options().KeepAlive {
+		return err
+	}
 	// 之后交给后台：服务器维护期间就在后台等着，起来后自动连上。
 	// 循环本身是传输无关的公共实现（nrpc.ServeReconnect，quic 客户端同源）。
 	go nrpc.ServeReconnect(ctx, nrpc.ReconnectConfig{
@@ -144,7 +150,7 @@ func (c *TcpClient) ListenAndServe(ctx context.Context) error {
 //
 // done 为 nil 表示这次没连上（调用方据此退避重试）。
 func (c *TcpClient) serveOnce(ctx context.Context) (<-chan struct{}, error) {
-	conn, err := net.Dial("tcp", c.address)
+	conn, err := (&net.Dialer{Timeout: c.WriteWait}).DialContext(ctx, "tcp", c.address)
 	if err != nil {
 		return nil, fmt.Errorf("tcp dial %s: %w", c.address, err)
 	}
@@ -168,23 +174,31 @@ func (c *TcpClient) serveOnce(ctx context.Context) (<-chan struct{}, error) {
 	if a := c.authSnapshot(); a != nil {
 		_ = ch.SetLocalAuth(a)
 	}
-	c.ch.Store(ch)
-
 	if c.handler != nil {
 		if err := c.handler.OnConnect(ctx, c.address); err != nil {
-			_ = conn.Close()
-			c.ch.Store(nil)
+			_ = ch.Close()
 			return nil, err
 		}
 	}
+	c.ch.Store(ch)
+	if !nrpc.SleepCtx(ctx, c.closeChan, 0) {
+		c.ch.CompareAndSwap(ch, nil)
+		_ = ch.Close()
+		return nil, errors.New("tcp client closed")
+	}
+	stop := context.AfterFunc(ctx, func() {
+		c.ch.CompareAndSwap(ch, nil)
+		_ = ch.Close()
+	})
 	done := make(chan struct{})
 	go func() {
 		defer func() {
-			c.ch.Store(nil)
+			stop()
+			c.ch.CompareAndSwap(ch, nil)
+			_ = ch.Close()
 			if c.handler != nil {
 				_ = c.handler.OnClose(ctx, ch)
 			}
-			_ = ch.Close()
 			close(done)
 		}()
 		if c.handler != nil {
@@ -294,7 +308,7 @@ func (c *TcpClient) Ready() bool { return c.ch.Load() != nil }
 
 func (c *TcpClient) Close() error {
 	c.closeOnce.Do(func() { close(c.closeChan) })
-	if ch := c.ch.Load(); ch != nil {
+	if ch := c.ch.Swap(nil); ch != nil {
 		return ch.Close()
 	}
 	return nil

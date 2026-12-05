@@ -89,6 +89,9 @@ type Connect struct {
 	// 上（进程收尾时资源不回收，测试里表现为收不到退出信号）。
 	serveWg sync.WaitGroup
 	serving atomic.Bool
+
+	dialMu     sync.Mutex
+	dialCancel context.CancelFunc
 }
 
 func (c *Connect) CallNetFunc(ctx context.Context, r *http.Request, service string, msgId uint64, msg []byte) ([]byte, error) {
@@ -486,6 +489,19 @@ func (c *Connect) ServeAsync() {
 
 // Close 优雅关闭：先停止所有监听器，再关闭 WebSocket 活跃连接与 bucket worker 池
 func (c *Connect) Close() error {
+	c.dialMu.Lock()
+	if c.dialCancel != nil {
+		c.dialCancel()
+	}
+	var client trpc.ICall
+	if c.server != nil {
+		client = c.server.getListen()
+	}
+	c.dialMu.Unlock()
+	var clientErr error
+	if closer, ok := client.(interface{ Close() error }); ok {
+		clientErr = closer.Close()
+	}
 	for _, l := range c.listeners {
 		if l.Listener != nil {
 			if err := l.Listener.Close(); err != nil {
@@ -508,32 +524,52 @@ func (c *Connect) Close() error {
 		c.debugSrv = nil
 	}
 	c.Log(logger.Info, "all listeners closed")
-	return nil
+	return clientErr
 }
 
 // Dial 建立客户端连接。返回 error 而非静默降级：未知协议直接报错，
 // 避免配置错误被掩盖（此前未知协议会静默走 WebSocket 且地址不带 scheme）。
 func (c *Connect) Dial(ctx context.Context, network, address string, options ...option.ConnectOption) error {
-	if c.server.getListen() != nil {
-		return errors.New("dial not allowed: server already listening")
-	}
-
 	// 不支持的协议直接返回错误，不再静默降级到 WebSocket
 	factory := c.resolveProtocol(network)
 	if factory == nil {
 		return fmt.Errorf("unsupported network type: %s", network)
 	}
 
+	c.dialMu.Lock()
+	if c.dialCancel != nil || c.server.getListen() != nil {
+		c.dialMu.Unlock()
+		return errors.New("dial not allowed: connection already configured")
+	}
+	ctx, cancel := context.WithCancel(ctx)
+	c.dialCancel = cancel
+	c.dialMu.Unlock()
+
 	// 地址形态由各传输自己解释：ws 需要 ws:// scheme 与 /ws 路径，tcp 要裸 host:port。
 	// 之前这段 URL 拼接写在调用方，协议细节泄漏到了抽象之外——每种新协议都要
 	// 在 Connect 里加一段 switch，而且只认 ws，其它协议永远 dial 不出去。
 	call, err := factory.CreateClient(ctx, c, address, options...)
 	if err != nil {
+		cancel()
+		c.dialMu.Lock()
+		c.dialCancel = nil
+		c.dialMu.Unlock()
 		c.Log(logger.Error, "%s dial error: %v", network, err)
 		return err
 	}
 	// 连同协议名一起登记：之后每次调用都会自动带上 sloth-protocol 头
+	c.dialMu.Lock()
+	if err := ctx.Err(); err != nil {
+		c.dialCancel = nil
+		c.dialMu.Unlock()
+		cancel()
+		if closer, ok := call.(interface{ Close() error }); ok {
+			_ = closer.Close()
+		}
+		return err
+	}
 	c.server.setListen(call, network)
+	c.dialMu.Unlock()
 	// 连接由传输自己建立（实现了 ListenAndServe 的那些：ws / tcp）
 	if d, ok := call.(interface{ ListenAndServe(context.Context) error }); ok {
 		if err := d.ListenAndServe(ctx); err != nil {

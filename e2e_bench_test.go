@@ -2,14 +2,19 @@ package sloth
 
 import (
 	"context"
+	"errors"
 	"io"
 	"os"
+	"strconv"
 	"strings"
+	"sync/atomic"
 	"testing"
 	"time"
 
 	"github.com/w6xian/sloth/v4/logger"
 )
+
+var errBenchEcho = errors.New("unexpected echo response")
 
 // 端到端 RPC 吞吐基准：真实 WS 连接 + 完整编解码链路（客户端 → 服务端 → 客户端）。
 // 用于观察热路径优化（手写 JSON 编码、分片名查表、分桶键零分配、对象池）的整体收益。
@@ -37,6 +42,7 @@ func startBenchEnv(b *testing.B) (ctx context.Context, cli *Connect) {
 	waitServerReady(b, ctx, addr)
 
 	cli = ClientConn(DefaultClient())
+	cli.Option.KeepAlive = false
 	go cli.Dial(ctx, "ws", addr)
 	waitClientReady(b, ctx, cli)
 
@@ -48,14 +54,110 @@ func startBenchEnv(b *testing.B) (ctx context.Context, cli *Connect) {
 	return ctx, cli
 }
 
-// benchCall 发起一次 RPC；端到端链路偶发瞬时错误（重连/超时抖动）时重试一次，
-// 避免把环境噪声记成基准失败。
+// benchCall deliberately does not retry: one iteration must be one RPC.
 func benchCall(ctx context.Context, cli *Connect, method string, args ...interface{}) ([]byte, error) {
-	res, err := cli.server.Call(ctx, method, args...)
-	if err != nil {
-		return cli.server.Call(ctx, method, args...)
+	return cli.server.Call(ctx, method, args...)
+}
+
+// BenchmarkRPCRoundTrip compares the same echo payload across transports.
+func BenchmarkRPCRoundTrip(b *testing.B) {
+	logger.SetOutput(io.Discard)
+	b.Cleanup(func() { logger.SetOutput(os.Stderr) })
+	for _, network := range []string{WS, TCP, QUIC, KCP} {
+		b.Run(network, func(b *testing.B) {
+			for _, size := range []int{32, 1024, 32 * 1024} {
+				payload := strings.Repeat("x", size)
+				for _, mode := range []string{"serial", "parallel"} {
+					b.Run(mode+"/"+strconv.Itoa(size)+"B", func(b *testing.B) {
+						ctx, _, cli := startRPCPair(b, network, &echoService{}, false)
+						call := func() error {
+							resp, err := cli.server.Call(ctx, "v1.Echo", payload)
+							if err != nil {
+								return err
+							}
+							if string(resp) != payload {
+								return errBenchEcho
+							}
+							return nil
+						}
+						if err := call(); err != nil {
+							b.Fatalf("warm-up: %v", err)
+						}
+						b.ReportAllocs()
+						b.SetBytes(int64(size))
+						if mode == "serial" {
+							for b.Loop() {
+								if err := call(); err != nil {
+									b.Fatal(err)
+								}
+							}
+							return
+						}
+						var failed atomic.Bool
+						b.ResetTimer()
+						b.RunParallel(func(pb *testing.PB) {
+							for pb.Next() {
+								if !failed.Load() {
+									if err := call(); err != nil && failed.CompareAndSwap(false, true) {
+										b.Error(err)
+									}
+								}
+							}
+						})
+						b.StopTimer()
+					})
+				}
+			}
+		})
 	}
-	return res, err
+}
+
+// BenchmarkRPCReconnect measures a deliberately closed local channel. Its
+// steady-state result is independent of the backoff wait measured here.
+func BenchmarkRPCReconnect(b *testing.B) {
+	logger.SetOutput(io.Discard)
+	b.Cleanup(func() { logger.SetOutput(os.Stderr) })
+	for _, network := range []string{WS, TCP, QUIC, KCP} {
+		b.Run(network, func(b *testing.B) {
+			ready := make(chan io.Closer, 2)
+			var untilReady, untilReply time.Duration
+			for b.Loop() {
+				// Independent disruptions: do not benchmark an ever-growing
+				// exponential series of synthetic failures across iterations.
+				b.StopTimer()
+				_, svr, cli := startRPCPair(b, network, &echoService{}, true, trackRPCReady(network, ready))
+				ch := waitRPCGeneration(b, ready)
+				warmCtx, stop := context.WithTimeout(context.Background(), 5*time.Second)
+				_, err := cli.server.Call(warmCtx, "v1.Echo", "warm-up")
+				stop()
+				if err != nil {
+					b.Fatal(err)
+				}
+				ctx, done := context.WithTimeout(context.Background(), 5*time.Second)
+				b.StartTimer()
+				begin := time.Now()
+				err = ch.Close()
+				if err != nil {
+					done()
+					b.Fatal(err)
+				}
+				_ = waitRPCGeneration(b, ready)
+				untilReady += time.Since(begin)
+				res, err := cli.server.Call(ctx, "v1.Echo", "recovered")
+				untilReply += time.Since(begin)
+				b.StopTimer()
+				done()
+				if err != nil || string(res) != "recovered" {
+					b.Fatalf("recovery echo = %q, %v", res, err)
+				}
+				_ = cli.Close()
+				_ = svr.Close()
+				b.StartTimer()
+			}
+			b.ReportMetric(float64(untilReady.Microseconds())/float64(b.N), "us/ready")
+			b.ReportMetric(float64(untilReply.Microseconds())/float64(b.N), "us/first-reply")
+		})
+	}
 }
 
 // 串行调用：单连接单协程的往返延迟与分配

@@ -1,8 +1,11 @@
 package kcp
 
 import (
+	"context"
 	"fmt"
 	"net"
+	"net/netip"
+	"time"
 
 	"github.com/w6xian/sloth/v4/option"
 
@@ -45,4 +48,35 @@ func Dial(address string, cfg option.KCPConfig) (net.Conn, error) {
 	}
 	tune(conn, cfg)
 	return conn, nil
+}
+
+func dialContext(ctx context.Context, address string, cfg option.KCPConfig) (net.Conn, error) {
+	host, port, err := net.SplitHostPort(address)
+	if err != nil {
+		return nil, err
+	}
+	// kcp-go does not accept a context. Resolve DNS ourselves; dialing a numeric
+	// address only creates the local UDP socket and does not wait for the peer.
+	if _, err := netip.ParseAddr(host); err != nil && host != "" {
+		resolveCtx, cancel := context.WithTimeout(ctx, 10*time.Second)
+		defer cancel()
+		ips, err := net.DefaultResolver.LookupIPAddr(resolveCtx, host)
+		if err != nil {
+			return nil, err
+		}
+		if len(ips) == 0 {
+			return nil, fmt.Errorf("kcp dial %s: no IP addresses", address)
+		}
+		host = ips[0].String()
+		for _, ip := range ips {
+			if ip.IP.To4() != nil {
+				host = ip.String()
+				break
+			}
+		}
+	}
+	if err := ctx.Err(); err != nil {
+		return nil, err
+	}
+	return Dial(net.JoinHostPort(host, port), cfg)
 }
